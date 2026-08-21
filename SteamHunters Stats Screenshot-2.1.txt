@@ -1,0 +1,520 @@
+// ==UserScript==
+// @name         SteamHunters Stats Screenshot
+// @namespace    kitt.steamhunters.tools
+// @version      2.1
+// @description  Screenshots the stats area on steamhunters.com, keeps the last 3 screenshots in a history panel, and lets you compare two of them.
+// @author       kitt
+// @match        https://steamhunters.com/id/*
+// @match        https://steamhunters.com/profiles/*
+// @grant        GM_addStyle
+// @grant        GM_registerMenuCommand
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @require      https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js
+// @run-at       document-idle
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // ---- Config ----
+    const CONFIG = {
+        autoScreenshot: false, // true = automatically screenshot on every page load
+        autoDelayMs: 1500,     // delay after load, so everything has finished rendering
+        padding: { top: 14, right: 14, bottom: 30, left: 14 }, // margin around the captured area
+        scale: 2,              // resolution multiplier (2 = crisp, retina-friendly)
+    };
+
+    const HISTORY_KEY = 'sh_screenshot_history_v1';
+    const MAX_HISTORY = 3;
+
+    // ---- Determine the capture region (stats column + "Compared to..." row) ----
+    function getStatsRegion() {
+        const statsBox = document.querySelector(
+            '.media-right.media-middle.text-right.hidden-xxs, .media-right.hidden-xxs'
+        );
+        const compareBox = document.querySelector(
+            '.stat-compare-container.hidden-xxs, .stat-compare-container'
+        );
+
+        if (!statsBox) return null;
+
+        const rects = [statsBox.getBoundingClientRect()];
+        if (compareBox) rects.push(compareBox.getBoundingClientRect());
+
+        const left = Math.min(...rects.map((r) => r.left));
+        const top = Math.min(...rects.map((r) => r.top));
+        const right = Math.max(...rects.map((r) => r.right));
+        const bottom = Math.max(...rects.map((r) => r.bottom));
+
+        const p = CONFIG.padding;
+        return {
+            x: left + window.scrollX - p.left,
+            y: top + window.scrollY - p.top,
+            width: right - left + p.left + p.right,
+            height: bottom - top + p.top + p.bottom,
+        };
+    }
+
+    function getUsername() {
+        const m =
+            location.pathname.match(/\/id\/([^/]+)/) ||
+            location.pathname.match(/\/profiles\/([^/]+)/);
+        return m ? m[1] : 'unknown';
+    }
+
+    // "Username - DD.MM.YYYY - HH-MM-SS.png"
+    function buildFilename() {
+        const d = new Date();
+        const p = (n) => String(n).padStart(2, '0');
+        const date = `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()}`;
+        const time = `${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
+        return `${getUsername()} - ${date} - ${time}.png`;
+    }
+
+    function downloadDataUrl(dataUrl, filename) {
+        const a = document.createElement('a');
+        a.href = dataUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+    }
+
+    // Yield to the browser for two animation frames so it actually paints
+    // pending DOM updates (like the toast) before a heavy synchronous task
+    // (html2canvas) blocks the main thread.
+    function nextPaint() {
+        return new Promise((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve))
+        );
+    }
+
+    // ---- History (last 3 screenshots, stored via Tampermonkey storage) ----
+    function loadHistory() {
+        return GM_getValue(HISTORY_KEY, []);
+    }
+
+    function addToHistory(entry) {
+        const arr = loadHistory();
+        arr.unshift(entry);
+        GM_setValue(HISTORY_KEY, arr.slice(0, MAX_HISTORY));
+    }
+
+    function clearHistory() {
+        GM_setValue(HISTORY_KEY, []);
+        compareSelection = [];
+    }
+
+    function deleteHistoryItem(idx) {
+        const arr = loadHistory();
+        arr.splice(idx, 1);
+        GM_setValue(HISTORY_KEY, arr);
+
+        // Drop the deleted index from the selection and shift any
+        // selected indices after it down by one, so selections stay valid.
+        compareSelection = compareSelection
+            .filter((i) => i !== idx)
+            .map((i) => (i > idx ? i - 1 : i));
+    }
+
+    // ---- Take the screenshot ----
+    async function takeScreenshot() {
+        const region = getStatsRegion();
+        if (!region) {
+            showToast('Stats area not found - wrong page?', true);
+            return;
+        }
+
+        showToast('Creating screenshot...');
+        await nextPaint(); // make sure the toast is actually visible before we block the thread
+
+        try {
+            const canvas = await html2canvas(document.body, {
+                x: region.x,
+                y: region.y,
+                width: region.width,
+                height: region.height,
+                scale: CONFIG.scale,
+                useCORS: true,
+                backgroundColor: null,
+                windowWidth: document.documentElement.scrollWidth,
+                windowHeight: document.documentElement.scrollHeight,
+            });
+
+            const filename = buildFilename();
+            const dataUrl = canvas.toDataURL('image/png');
+
+            downloadDataUrl(dataUrl, filename);
+            addToHistory({ dataUrl, filename, timestamp: Date.now() });
+            refreshHistoryButtonLabel();
+            showToast('Screenshot saved ✓');
+        } catch (err) {
+            console.error('[SH-Screenshot] Error:', err);
+            showToast('Screenshot failed (check console).', true);
+        }
+    }
+
+    // ---- UI: buttons + toast ----
+    function addButtons() {
+        const capBtn = document.createElement('button');
+        capBtn.textContent = '📸 Stats Screenshot';
+        capBtn.id = 'sh-screenshot-btn';
+        capBtn.addEventListener('click', takeScreenshot);
+        document.body.appendChild(capBtn);
+
+        const histBtn = document.createElement('button');
+        histBtn.id = 'sh-history-btn';
+        histBtn.addEventListener('click', toggleHistoryPanel);
+        document.body.appendChild(histBtn);
+
+        refreshHistoryButtonLabel();
+    }
+
+    function refreshHistoryButtonLabel() {
+        const btn = document.getElementById('sh-history-btn');
+        if (btn) btn.textContent = `🕓 History (${loadHistory().length})`;
+    }
+
+    function showToast(msg, isError) {
+        let toast = document.getElementById('sh-screenshot-toast');
+        if (!toast) {
+            toast = document.createElement('div');
+            toast.id = 'sh-screenshot-toast';
+            document.body.appendChild(toast);
+        }
+        toast.textContent = msg;
+        toast.style.background = isError ? '#b33' : '#222';
+        toast.style.opacity = '1';
+        clearTimeout(toast._hideTimer);
+        toast._hideTimer = setTimeout(() => {
+            toast.style.opacity = '0';
+        }, 2500);
+    }
+
+    // ---- History panel ----
+    let compareSelection = []; // indices into the history array
+
+    function toggleHistoryPanel() {
+        const existing = document.getElementById('sh-history-panel');
+        if (existing) {
+            existing.remove();
+            compareSelection = [];
+            return;
+        }
+        buildHistoryPanel();
+    }
+
+    // Removes the panel DOM node without touching compareSelection.
+    // Used when we just want to re-render the panel (e.g. after a checkbox click).
+    function removeHistoryPanelDom() {
+        const existing = document.getElementById('sh-history-panel');
+        if (existing) existing.remove();
+    }
+
+    function buildHistoryPanel() {
+        const panel = document.createElement('div');
+        panel.id = 'sh-history-panel';
+
+        const history = loadHistory();
+
+        if (history.length === 0) {
+            panel.innerHTML = '<div class="sh-history-empty">No screenshots in history yet.</div>';
+            document.body.appendChild(panel);
+            return;
+        }
+
+        const clearBtn = document.createElement('button');
+        clearBtn.id = 'sh-clear-btn';
+        clearBtn.textContent = '🗑 Clear all';
+        panel.appendChild(clearBtn);
+
+        const list = document.createElement('div');
+        list.className = 'sh-history-list';
+
+        history.forEach((entry, idx) => {
+            const item = document.createElement('div');
+            item.className = 'sh-history-item';
+
+            const checked = compareSelection.includes(idx) ? 'checked' : '';
+            item.innerHTML = `
+                <input type="checkbox" class="sh-history-check" data-idx="${idx}" ${checked}>
+                <img src="${entry.dataUrl}" class="sh-history-thumb" data-idx="${idx}" title="Select for comparison">
+                <div class="sh-history-meta">
+                    <div class="sh-history-name">${entry.filename}</div>
+                    <button class="sh-history-download" data-idx="${idx}">⬇ Download</button>
+                </div>
+                <button class="sh-history-delete" data-idx="${idx}" title="Delete this screenshot">✕</button>
+            `;
+            list.appendChild(item);
+        });
+
+        panel.appendChild(list);
+
+        const compareBtn = document.createElement('button');
+        compareBtn.id = 'sh-compare-btn';
+        compareBtn.textContent = 'Compare (select 2)';
+        compareBtn.disabled = compareSelection.length !== 2;
+        panel.appendChild(compareBtn);
+
+        document.body.appendChild(panel);
+
+        // Events
+        panel.querySelectorAll('.sh-history-check, .sh-history-thumb').forEach((el) => {
+            el.addEventListener('click', (e) => {
+                const idx = Number(e.currentTarget.dataset.idx);
+                toggleCompareSelection(idx);
+            });
+        });
+
+        panel.querySelectorAll('.sh-history-download').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+                const idx = Number(e.currentTarget.dataset.idx);
+                const entry = loadHistory()[idx];
+                if (entry) downloadDataUrl(entry.dataUrl, entry.filename);
+            });
+        });
+
+        panel.querySelectorAll('.sh-history-delete').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+                const idx = Number(e.currentTarget.dataset.idx);
+                deleteHistoryItem(idx);
+                refreshHistoryButtonLabel();
+                removeHistoryPanelDom();
+                buildHistoryPanel();
+                showToast('Screenshot removed from history');
+            });
+        });
+
+        clearBtn.addEventListener('click', () => {
+            clearHistory();
+            refreshHistoryButtonLabel();
+            removeHistoryPanelDom();
+            buildHistoryPanel();
+            showToast('History cleared');
+        });
+
+        compareBtn.addEventListener('click', openCompareView);
+    }
+
+    function toggleCompareSelection(idx) {
+        const pos = compareSelection.indexOf(idx);
+        if (pos >= 0) {
+            compareSelection.splice(pos, 1);
+        } else {
+            if (compareSelection.length >= 2) {
+                compareSelection.shift(); // drop the oldest selected one
+            }
+            compareSelection.push(idx);
+        }
+        toggleHistoryPanel(); // remove panel
+        buildHistoryPanel(); // rebuild panel with current state
+    }
+
+    // ---- Compare view ----
+    function openCompareView() {
+        if (compareSelection.length !== 2) return;
+        const history = loadHistory();
+        const [a, b] = compareSelection
+            .slice()
+            .sort((x, y) => x - y)
+            .map((i) => history[i]);
+
+        const overlay = document.createElement('div');
+        overlay.id = 'sh-compare-overlay';
+        overlay.innerHTML = `
+            <div id="sh-compare-box">
+                <button id="sh-compare-close">✕</button>
+                <div class="sh-compare-pair">
+                    <div class="sh-compare-col">
+                        <div class="sh-compare-label">${a.filename}</div>
+                        <img src="${a.dataUrl}">
+                    </div>
+                    <div class="sh-compare-col">
+                        <div class="sh-compare-label">${b.filename}</div>
+                        <img src="${b.dataUrl}">
+                    </div>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(overlay);
+
+        overlay.querySelector('#sh-compare-close').addEventListener('click', () => overlay.remove());
+        overlay.addEventListener('click', (e) => {
+            if (e.target === overlay) overlay.remove();
+        });
+    }
+
+    // ---- Styles ----
+    GM_addStyle(`
+        #sh-screenshot-btn, #sh-history-btn {
+            position: fixed;
+            right: 20px;
+            z-index: 999999;
+            padding: 10px 16px;
+            background: #1b2838;
+            color: #c7d5e0;
+            border: 1px solid #66c0f4;
+            border-radius: 4px;
+            font-size: 13px;
+            cursor: pointer;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.4);
+        }
+        #sh-screenshot-btn { top: 20px; }
+        #sh-history-btn { top: 64px; }
+        #sh-screenshot-btn:hover, #sh-history-btn:hover { background: #2a475e; }
+
+        #sh-screenshot-toast {
+            position: fixed;
+            top: 108px;
+            right: 20px;
+            z-index: 1000000;
+            padding: 8px 14px;
+            border-radius: 4px;
+            color: #fff;
+            font-size: 12px;
+            opacity: 0;
+            transition: opacity 0.3s ease;
+            pointer-events: none;
+        }
+
+        #sh-history-panel {
+            position: fixed;
+            top: 108px;
+            right: 20px;
+            z-index: 999999;
+            width: 300px;
+            max-height: 70vh;
+            overflow-y: auto;
+            background: #1b2838;
+            border: 1px solid #66c0f4;
+            border-radius: 4px;
+            padding: 10px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.4);
+        }
+        .sh-history-empty { color: #c7d5e0; font-size: 12px; }
+        .sh-history-item {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 0;
+            border-bottom: 1px solid #2a475e;
+        }
+        .sh-history-item:last-child { border-bottom: none; }
+        .sh-history-delete {
+            background: none;
+            border: none;
+            color: #d97070;
+            font-size: 13px;
+            cursor: pointer;
+            padding: 2px 6px;
+            flex-shrink: 0;
+        }
+        .sh-history-delete:hover { color: #ff8080; }
+        #sh-clear-btn {
+            width: 100%;
+            margin-bottom: 8px;
+            padding: 6px;
+            background: none;
+            border: 1px solid #d97070;
+            color: #d97070;
+            border-radius: 4px;
+            font-size: 11px;
+            cursor: pointer;
+        }
+        #sh-clear-btn:hover { background: rgba(217, 112, 112, 0.15); }
+        .sh-history-thumb {
+            width: 60px;
+            height: 40px;
+            object-fit: cover;
+            border-radius: 3px;
+            cursor: pointer;
+            border: 2px solid transparent;
+        }
+        .sh-history-check:checked + .sh-history-thumb { border-color: #66c0f4; }
+        .sh-history-meta { flex: 1; min-width: 0; }
+        .sh-history-name {
+            color: #c7d5e0;
+            font-size: 11px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .sh-history-download {
+            margin-top: 4px;
+            background: none;
+            border: none;
+            color: #66c0f4;
+            font-size: 11px;
+            cursor: pointer;
+            padding: 0;
+        }
+        #sh-compare-btn {
+            margin-top: 10px;
+            width: 100%;
+            padding: 8px;
+            background: #66c0f4;
+            color: #1b2838;
+            border: none;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+        #sh-compare-btn:disabled {
+            background: #2a475e;
+            color: #6b7f8e;
+            cursor: not-allowed;
+        }
+
+        #sh-compare-overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(0,0,0,0.8);
+            z-index: 9999999;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        #sh-compare-box {
+            position: relative;
+            background: #1b2838;
+            border-radius: 6px;
+            padding: 30px 20px 20px;
+            max-width: 95vw;
+            max-height: 90vh;
+            overflow: auto;
+        }
+        #sh-compare-close {
+            position: absolute;
+            top: 8px;
+            right: 8px;
+            background: none;
+            border: none;
+            color: #c7d5e0;
+            font-size: 16px;
+            cursor: pointer;
+        }
+        .sh-compare-pair { display: flex; gap: 20px; }
+        .sh-compare-col { text-align: center; }
+        .sh-compare-col img { max-width: 40vw; border-radius: 4px; }
+        .sh-compare-label { color: #c7d5e0; font-size: 12px; margin-bottom: 6px; }
+    `);
+
+    if (typeof GM_registerMenuCommand === 'function') {
+        GM_registerMenuCommand('Take stats screenshot', takeScreenshot);
+    }
+
+    function init() {
+        addButtons();
+        if (CONFIG.autoScreenshot) {
+            setTimeout(takeScreenshot, CONFIG.autoDelayMs);
+        }
+    }
+
+    if (document.readyState === 'complete') {
+        init();
+    } else {
+        window.addEventListener('load', () => setTimeout(init, 300));
+    }
+})();
